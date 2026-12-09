@@ -80,6 +80,9 @@ except ImportError:
 # HER Revocation lives in its own script (her_revocation.py, next to this file) —
 # it's a standalone module you can also run by hand from the command line, and
 # this server just imports it rather than duplicating its logic inline.
+import sqs_monitor
+import ps_dashboard
+
 from her_revocation import (
     REVOKE_API_CONFIG, get_env_token as get_her_revoke_token, revoke_many,
     get_token_status, set_token as set_her_revoke_token,
@@ -585,13 +588,13 @@ _xacct_clients = {}
 _xacct_lock = threading.Lock()
 
 
-def _get_cross_account_client(service, role_arn, region, env):
+def _get_cross_account_client(service, role_arn, region, env, config=None):
     """Reusable, auto-refreshing boto3 client ('sqs' or 'sns') for a destination
     account. Cached per (service, role, region), so AGG, DISAGG and Rate Comparison
     for the same destination share one assumed-role SQS session, and NSM Disagg
     shares one SNS session. boto3 clients are thread-safe, and RefreshableCredentials
     serializes its own refresh, so the dispatch thread pools can share it safely."""
-    key = (service, role_arn, region)
+    key = (service, role_arn, region, id(config) if config else None)
     with _xacct_lock:
         client = _xacct_clients.get(key)
         if client is None:
@@ -602,7 +605,7 @@ def _get_cross_account_client(service, role_arn, region, env):
             )
             bc_session = get_botocore_session()
             bc_session._credentials = credentials   # standard way to plug in refreshable assume-role creds
-            client = boto3.Session(botocore_session=bc_session, region_name=region).client(service)
+            client = boto3.Session(botocore_session=bc_session, region_name=region).client(service, config=config)
             _xacct_clients[key] = client
     return client
 
@@ -670,6 +673,31 @@ def get_sns_client(env):
                    f"{env.upper()}_DESTINATION_ROLE_ARN is not set — publishing with the source role, which only "
                    f"works if the topic's access policy allows it.")
     return _get_boto3_session(None, region).client('sns')
+
+
+_monitor_clients = {}
+_monitor_clients_lock = threading.Lock()
+
+
+def _sqs_monitor_client(cred, region, service, config):
+    """Client factory for sqs_monitor (the SQS Queues tab). Same identity rules as
+    dispatch: EU / CA go through <ENV>_DESTINATION_ROLE_ARN when it's set, everything
+    else (NA / NA2) uses the pod's own role. All read-only calls — the identity needs
+    sqs:GetQueueAttributes, cloudwatch:GetMetricData, autoscaling:DescribeAutoScalingGroups
+    and ec2:DescribeInstances in its own account."""
+    role_arn = _destination_role_arn(cred) if cred in ('EU', 'CA') else None
+    if role_arn:
+        return _get_cross_account_client(service, role_arn, region, cred, config)
+    key = (service, region)
+    with _monitor_clients_lock:
+        client = _monitor_clients.get(key)
+        if client is None:
+            client = boto3.Session(region_name=region).client(service, config=config)
+            _monitor_clients[key] = client
+    return client
+
+
+sqs_monitor.set_client_factory(_sqs_monitor_client)
 
 
 def build_queue_url(script_type, env, queue_name):
@@ -1040,6 +1068,43 @@ def dispatch_rate_comparison():
     except Exception as e:
         log.exception('Rate comparison dispatch error')
         return jsonify({'status': 'error', 'message': str(e)}), 500
+
+
+# ─── SQS QUEUES (monitoring) ─────────────────────────────────────
+# Read-only view of queue depth / throughput / boxes — logic lives in sqs_monitor.py.
+# Results are cached for QM_CACHE_SECONDS (30s) and shared by everyone viewing the
+# tab, so AWS is hit at most twice a minute however many people have it open.
+SQS_MONITOR_MIN_FORCE_SECONDS = 10
+
+
+@app.route('/api/queue-metrics', methods=['GET'])
+@admin_or_ps_required
+def queue_metrics():
+    if request.args.get('demo'):
+        return jsonify(sqs_monitor.demo_metrics())
+    # "Refresh now" bypasses the cache, but not more than once every few seconds,
+    # so several people mashing the button can't fan out into hundreds of AWS calls.
+    force = (request.args.get('refresh') == '1'
+             and time.time() - sqs_monitor._cache['at'] >= SQS_MONITOR_MIN_FORCE_SECONDS)
+    try:
+        return jsonify(sqs_monitor.get_metrics(force=force))
+    except Exception as e:
+        log.exception('SQS queue metrics error')
+        return jsonify({'status': 'error', 'message': str(e)}), 500
+
+
+@app.route('/api/ps-dashboard', methods=['GET'])
+@login_required
+def ps_dashboard_data():
+    """Live Jira data for the PS Dashboard tab (cached 30s, shared by everyone)."""
+    force = request.args.get('refresh') == '1'
+    try:
+        return jsonify(ps_dashboard.get_data(force=force))
+    except ps_dashboard.NotConfigured as e:
+        return jsonify({'status': 'error', 'message': str(e)}), 503
+    except Exception as e:
+        log.exception('PS dashboard Jira fetch error')
+        return jsonify({'status': 'error', 'message': 'Jira request failed'}), 502
 
 
 # ─── HER REVOCATION ──────────────────────────────────────────────
@@ -1550,6 +1615,47 @@ if os.environ.get('OPSHUB_ENABLE_NISC') == '1':
         register_nisc_routes(app)
     except Exception as e:
         print(f'  ⚠ NISC onboarding failed to load, continuing without it: {e}')
+# ─── SEASONAL EMAIL TAB ──────────────────────────────────────────
+# Lives in seasonal_email.py (next to this file), like HER Revocation. Same
+# access as HER Revocation (admin + PS). The DevTools IP lookup uses the same
+# cross-account roles as SQS (<ENV>_DESTINATION_ROLE_ARN) when one is set, and
+# finished runs are added to the shared Run History tab.
+import seasonal_email
+
+
+def _seasonal_ec2_client(env_code, region):
+    # Same identity and cached clients the SQS Queues tab uses for its box
+    # counts (ec2:DescribeInstances): NA/NA2 use the pod's own role, EU/CA
+    # their <ENV>_DESTINATION_ROLE_ARN.
+    cred = 'NA' if env_code in ('NA', 'NA2') else env_code
+    return _sqs_monitor_client(cred, region, 'ec2', None)
+
+
+def _seasonal_run_history(entry):
+    # Same file the other tabs write to (RUN_LOG_S3_KEY). Unlike _load_run_log,
+    # a failed S3 read is NOT treated as an empty log here, so a hiccup can
+    # never overwrite the existing Run History with just this one entry.
+    entry = {'id': uuid.uuid4().hex, 'timestamp': datetime.now(timezone.utc).isoformat(), **entry}
+    with _run_log_lock:
+        try:
+            obj = get_s3_client().get_object(Bucket=RUN_LOG_S3_BUCKET, Key=RUN_LOG_S3_KEY)
+            entries = json.loads(obj['Body'].read())
+        except ClientError as e:
+            if e.response.get('Error', {}).get('Code') not in ('NoSuchKey', '404'):
+                raise
+            entries = []
+        entries.insert(0, entry)
+        _save_run_log(_prune_run_log(entries))
+
+
+seasonal_email.register_routes(
+    app, admin_or_ps_required,
+    get_user=lambda: session['user']['email'],
+    ec2_client_factory=_seasonal_ec2_client,
+    run_history_writer=_seasonal_run_history,
+)
+# ─── END SEASONAL EMAIL TAB ──────────────────────────────────────
+
 
 if __name__ == '__main__':
     if LOCAL_NO_AUTH:
